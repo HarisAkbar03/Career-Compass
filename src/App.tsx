@@ -1,16 +1,23 @@
-// src/App.tsx
 import React, { useState } from "react";
-import { Search, FileText, ArrowRightCircle, Sparkles } from "lucide-react";
+import { BrowserRouter as Router, Routes, Route, Navigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
+import { Search, FileText, ArrowRightCircle, Sparkles, LogOut } from "lucide-react";
 import { analyzeCareerPath } from "./services/api";
 import AnalysisDashboard from "./components/AnalysisDashboard";
 import type { CareerAnalysisResponse } from "./types";
+import { AuthProvider, useAuth } from "./context/AuthContext";
+import ProtectedRoute from "./auth/ProtectedRoute";
+import SignIn from "./auth/signin";
 
-type AppView = "input" | "analyzing" | "results";
-
-const App: React.FC = () => {
+// ----------------------------------------------------------
+// HOME PAGE
+// ----------------------------------------------------------
+const Home: React.FC = () => {
+  const navigate = useNavigate();
+  const { logout } = useAuth();
   const [targetRole, setTargetRole] = useState("");
   const [resumeText, setResumeText] = useState("");
-  const [view, setView] = useState<AppView>("input");
+  const [view, setView] = useState<"input" | "analyzing" | "results">("input");
   const [analysis, setAnalysis] = useState<CareerAnalysisResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -37,10 +44,19 @@ const App: React.FC = () => {
     setAnalysis(null);
     setView("input");
     setError(null);
-    // keep targetRole & resumeText so user can tweak if they want
   };
 
-  // === RESULTS VIEW ===
+  const handleSignOut = async () => {
+    try {
+      console.log("Signing out...");
+      await logout();
+      console.log("Sign out complete, navigating to /signin");
+      navigate("/signin");
+    } catch (err: any) {
+      console.error("Sign out error:", err);
+    }
+  };
+
   if (view === "results" && analysis) {
     return (
       <AnalysisDashboard
@@ -51,9 +67,17 @@ const App: React.FC = () => {
     );
   }
 
-  // === INPUT + LOADING VIEW ===
   return (
-    <div className="min-h-screen bg-gradient-to-b from-slate-950 via-slate-900 to-slate-950 text-white flex items-center justify-center px-6">
+    <div className="min-h-screen bg-gradient-to-b from-slate-950 via-slate-900 to-slate-950 text-white flex items-center justify-center px-6 relative">
+      {/* Sign Out Button - Top Right */}
+      <button
+        onClick={handleSignOut}
+        className="absolute top-6 right-6 flex items-center gap-2 bg-red-500/20 hover:bg-red-500/30 text-red-400 border border-red-500/30 px-4 py-2 rounded-lg font-medium text-sm transition-all"
+      >
+        <LogOut className="w-4 h-4" />
+        Sign Out
+      </button>
+
       <div className="max-w-3xl w-full space-y-10 animate-fade-in">
 
         {/* Logo */}
@@ -70,8 +94,8 @@ const App: React.FC = () => {
             Find Your Next Role
           </h2>
           <p className="text-slate-400 mt-3 text-lg leading-relaxed">
-            Paste your resume and tell us what you want to do. Our AI will analyze your fit 
-            and uncover high-match job opportunities.
+            Paste your resume and tell us what you want to do. Our AI will
+            analyze your fit and uncover high-match job opportunities.
           </p>
         </div>
 
@@ -127,9 +151,7 @@ const App: React.FC = () => {
               className="w-full flex items-center justify-center gap-2 bg-neon-blue/20 hover:bg-neon-blue/30 disabled:opacity-60 disabled:cursor-not-allowed text-neon-blue border border-neon-blue/30 py-3 rounded-xl font-medium text-sm transition-all backdrop-blur-md"
             >
               {view === "analyzing" ? (
-                <>
-                  Analyzing…
-                </>
+                <>Analyzing…</>
               ) : (
                 <>
                   Analyze & Find Jobs
@@ -140,6 +162,7 @@ const App: React.FC = () => {
           </div>
         </div>
 
+        {/* Loading Overlay */}
         {view === "analyzing" && (
           <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center px-4">
             <div className="w-full max-w-md glass-card border border-white/10 rounded-2xl p-6 space-y-4 shadow-xl">
@@ -164,7 +187,9 @@ const App: React.FC = () => {
                       className="w-2 h-2 rounded-full bg-neon-blue/70 animate-ping"
                       style={{ animationDelay: `${idx * 150}ms` }}
                     />
-                    <span className={idx < 2 ? "text-white" : "text-slate-400"}>{step}</span>
+                    <span className={idx < 2 ? "text-white" : "text-slate-400"}>
+                      {step}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -182,9 +207,34 @@ const App: React.FC = () => {
         <p className="text-center text-slate-600 text-xs">
           Powered by Gemini 2.5 • Built with React & Tailwind
         </p>
-
       </div>
     </div>
+  );
+};
+
+// ----------------------------------------------------------
+// ROUTER WRAPPER
+// ----------------------------------------------------------
+const App: React.FC = () => {
+  return (
+    <AuthProvider>
+      <Router>
+        <Routes>
+          {/* Default → Sign In */}
+          <Route path="/" element={<SignIn />} />
+
+          {/* Protected Route */}
+          <Route
+            path="/home"
+            element={
+              <ProtectedRoute>
+                <Home />
+              </ProtectedRoute>
+            }
+          />
+        </Routes>
+      </Router>
+    </AuthProvider>
   );
 };
 

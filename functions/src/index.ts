@@ -57,31 +57,155 @@ interface CareerAnalysisRequest {
   jobsRequested?: number;
 }
 
-// Prefer GEMINI_API_KEY (what Google docs use), fall back to API_KEY if you
-// already set that locally.
-const apiKey = process.env.GEMINI_API_KEY ?? process.env.API_KEY;
-
-if (!apiKey) {
-  console.error("Missing GEMINI_API_KEY / API_KEY env var");
+// Support multiple API keys from different accounts for quota management
+// You can set: GEMINI_API_KEY_1, GEMINI_API_KEY_2, GEMINI_API_KEY_3, etc.
+// Or use the legacy GEMINI_API_KEY / API_KEY for backward compatibility
+function getApiKeys(): string[] {
+  const keys: string[] = [];
+  
+  // Try legacy keys first
+  if (process.env.GEMINI_API_KEY) keys.push(process.env.GEMINI_API_KEY);
+  if (process.env.API_KEY && !keys.includes(process.env.API_KEY)) {
+    keys.push(process.env.API_KEY);
+  }
+  
+  // Try numbered keys (GEMINI_API_KEY_1, GEMINI_API_KEY_2, etc.)
+  let i = 1;
+  while (true) {
+    const key = process.env[`GEMINI_API_KEY_${i}`];
+    if (!key) break;
+    if (!keys.includes(key)) keys.push(key);
+    i++;
+  }
+  
+  return keys;
 }
 
-// Create the GenAI client once.
-const ai = new GoogleGenAI({ apiKey });
+const apiKeys = getApiKeys();
+if (apiKeys.length === 0) {
+  console.error("Missing API keys! Set GEMINI_API_KEY, API_KEY, or GEMINI_API_KEY_1, GEMINI_API_KEY_2, etc.");
+}
+
+console.log(`[Config] Loaded ${apiKeys.length} API key(s) for rotation`);
+
+// Model configuration - using gemini-2.5-flash with fresh quotas
+const PRIMARY_MODEL = "gemini-2.5-flash";
+const FALLBACK_MODEL = "gemini-2.0-flash"; // Fallback to 2.0 if 2.5 fails
+
+
+// Helper: detect quota / rate-limit errors from Gemini
+function isQuotaError(err: any): boolean {
+  if (!err) return false;
+
+  const code = (err.code || err.status || "").toString();
+  if (code === "429") return true;
+
+  const msg = (err.message || "").toLowerCase();
+  if (msg.includes("quota") || msg.includes("rate") || msg.includes("resource_exhausted")) {
+    return true;
+  }
+
+  // Some errors hide info in err.error
+  if (err.error?.status === "RESOURCE_EXHAUSTED") return true;
+
+  return false;
+}
+
+// Reusable function to generate content with a specific model and API key
+async function generateWithModel(
+  modelName: string,
+  apiKey: string,
+  prompt: string,
+  systemInstruction: string,
+  responseSchema: any
+) {
+  const ai = new GoogleGenAI({ apiKey });
+  const response = await ai.models.generateContent({
+    model: modelName,
+    contents: prompt,
+    config: {
+      systemInstruction,
+      responseMimeType: "application/json",
+      responseSchema,
+    },
+  });
+
+  const text = response.text;
+  if (!text) {
+    throw new Error("Empty response from Gemini");
+  }
+
+  return JSON.parse(text);
+}
+
+// Try all API keys in rotation until one works
+async function generateWithKeyRotation(
+  modelName: string,
+  prompt: string,
+  systemInstruction: string,
+  responseSchema: any
+): Promise<{ result: any; apiKeyIndex: number; modelUsed: string }> {
+  if (apiKeys.length === 0) {
+    throw new Error("No API keys configured");
+  }
+
+  // Try primary model with all keys first
+  for (let i = 0; i < apiKeys.length; i++) {
+    try {
+      console.log(`[AI] Attempting with API key ${i + 1}/${apiKeys.length} and model: ${modelName}`);
+      const result = await generateWithModel(modelName, apiKeys[i], prompt, systemInstruction, responseSchema);
+      return { result, apiKeyIndex: i, modelUsed: modelName };
+    } catch (err: any) {
+      console.warn(`[AI] API key ${i + 1} failed with model ${modelName}:`, err?.message || err);
+      
+      // If it's a quota error, try next key
+      if (isQuotaError(err) && i < apiKeys.length - 1) {
+        console.log(`[AI] Quota error on key ${i + 1}, trying next key...`);
+        continue;
+      }
+      
+      // If it's not a quota error or last key, re-throw
+      if (!isQuotaError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  // If all keys failed with primary model, try fallback model
+  if (modelName !== FALLBACK_MODEL) {
+    console.warn(`[AI] All keys exhausted for ${modelName}, trying fallback model: ${FALLBACK_MODEL}`);
+    return generateWithKeyRotation(FALLBACK_MODEL, prompt, systemInstruction, responseSchema);
+  }
+
+  // All keys and models exhausted
+  throw new Error("All API keys and models exhausted due to quota limits");
+}
 
 export const analyzeCareerPath = onRequest(
   {
     // Let Firebase handle CORS for this function.
-    cors: ["http://localhost:5173"], // or ["*"] while you're testing
+    cors: true, // Allow all origins in development
   },
   async (req, res) => {
+    // Set CORS headers explicitly for emulator compatibility
+    res.set("Access-Control-Allow-Origin", "*");
+    res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.set("Access-Control-Allow-Headers", "Content-Type");
+
+    // Handle preflight OPTIONS request
+    if (req.method === "OPTIONS") {
+      res.status(204).send("");
+      return;
+    }
+
     try {
       if (req.method !== "POST") {
         res.status(405).send("Only POST allowed");
         return;
       }
 
-      if (!apiKey) {
-        res.status(500).json({ error: "Server configuration error (missing API key)" });
+      if (apiKeys.length === 0) {
+        res.status(500).json({ error: "Server configuration error (no API keys configured)" });
         return;
       }
 
@@ -163,72 +287,81 @@ For each of the ${numberedJobs.length} real jobs listed above, provide matchReas
         `3) Job matching: Analyze ONLY the real jobs provided in the prompt. Do NOT generate or create any jobs.`
       );
 
-      const response = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: prompt,
-        config: {
-          systemInstruction: updatedSystemInstruction,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: "object",
-            properties: {
-              summary: { type: "string" },
-              strengths: { type: "array", items: { type: "string" } },
-              weaknesses: { type: "array", items: { type: "string" } },
-              missingSkills: { type: "array", items: { type: "string" } },
-              resumeImprovements: {
-                type: "array",
-                items: { type: "string" },
+      const responseSchema = {
+        type: "object",
+        properties: {
+          summary: { type: "string" },
+          strengths: { type: "array", items: { type: "string" } },
+          weaknesses: { type: "array", items: { type: "string" } },
+          missingSkills: { type: "array", items: { type: "string" } },
+          resumeImprovements: {
+            type: "array",
+            items: { type: "string" },
+          },
+          improvedResumeText: { type: "string" },
+          jobSuggestions: { type: "array", items: { type: "string" } },
+          roleFitScore: { type: "integer" },
+          hasMoreJobs: { type: "boolean" },
+          // We'll still ask for jobResults but we'll IGNORE them and use only real jobs
+          jobResults: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string" },
+                company: { type: "string" },
+                location: { type: "string" },
+                matchReason: { type: "string" },
+                matchScore: { type: "integer" },
               },
-              improvedResumeText: { type: "string" },
-              jobSuggestions: { type: "array", items: { type: "string" } },
-              roleFitScore: { type: "integer" },
-              hasMoreJobs: { type: "boolean" },
-              // We'll still ask for jobResults but we'll IGNORE them and use only real jobs
-              jobResults: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    title: { type: "string" },
-                    company: { type: "string" },
-                    location: { type: "string" },
-                    matchReason: { type: "string" },
-                    matchScore: { type: "integer" },
-                  },
-                  required: [
-                    "title",
-                    "company",
-                    "location",
-                    "matchReason",
-                    "matchScore",
-                  ],
-                },
-              },
+              required: [
+                "title",
+                "company",
+                "location",
+                "matchReason",
+                "matchScore",
+              ],
             },
-            required: [
-              "summary",
-              "strengths",
-              "weaknesses",
-              "missingSkills",
-              "resumeImprovements",
-              "improvedResumeText",
-              "jobSuggestions",
-              "roleFitScore",
-              "hasMoreJobs",
-              "jobResults",
-            ],
           },
         },
-      });
+        required: [
+          "summary",
+          "strengths",
+          "weaknesses",
+          "missingSkills",
+          "resumeImprovements",
+          "improvedResumeText",
+          "jobSuggestions",
+          "roleFitScore",
+          "hasMoreJobs",
+          "jobResults",
+        ],
+      };
 
-      const text = response.text;
-      if (!text) {
-        res.status(500).json({ error: "Empty response from AI" });
+      // Try all API keys with automatic rotation and model fallback
+      let json;
+      let modelUsed: string;
+      let apiKeyIndex: number;
+
+      try {
+        const result = await generateWithKeyRotation(
+          PRIMARY_MODEL,
+          prompt,
+          updatedSystemInstruction,
+          responseSchema
+        );
+        json = result.result;
+        modelUsed = result.modelUsed;
+        apiKeyIndex = result.apiKeyIndex;
+        console.log(`[AI] Successfully generated response using API key ${apiKeyIndex + 1}/${apiKeys.length} and model: ${modelUsed}`);
+      } catch (err: any) {
+        console.error("[AI] All API keys and models exhausted:", err?.message || err);
+        res.status(503).json({
+          error: "AI service is unavailable right now. Please try again later.",
+          details: "All API keys and models failed due to quota limits or errors.",
+        });
         return;
       }
-
-      const json = JSON.parse(text);
       
       // Helper function to normalize strings for matching
       const normalize = (str: string) => str.toLowerCase().trim();
@@ -311,8 +444,10 @@ For each of the ${numberedJobs.length} real jobs listed above, provide matchReas
       res.status(200).json(json);
     } catch (err: any) {
       console.error("AI Analysis Error:", err);
-      // CORS headers are already handled by onRequest({ cors: ... }),
-      // so we just need to send an error body.
+      // Ensure CORS headers are set on error responses too
+      res.set("Access-Control-Allow-Origin", "*");
+      res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.set("Access-Control-Allow-Headers", "Content-Type");
       res.status(500).json({
         error:
           err?.message ??
